@@ -1,0 +1,1 @@
+{"name":"sasindu-voice","compatibilityDate":"2026-12-18","assets":{"notFoundHandling":"single-page-application","runWorkerFirst":["/api/*"]},"env":{"ASSETS":{"type":"assets"}},"manifest":{"type":"partial","mainModule":"index.js","modules":{}}}

@@ -1,0 +1,96 @@
+// worker/index.ts
+function base64url(data) {
+	let binary = "";
+	for (const byte of data) binary += String.fromCharCode(byte);
+	return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+async function createJWT(env, video, identity) {
+	const now = Math.floor(Date.now() / 1e3);
+	const header = {
+		alg: "HS256",
+		typ: "JWT"
+	};
+	const payload = {
+		iss: env.LIVEKIT_API_KEY,
+		nbf: now - 5,
+		exp: now + 600,
+		video
+	};
+	if (identity) payload.sub = identity;
+	const encoder = new TextEncoder();
+	const unsigned = base64url(encoder.encode(JSON.stringify(header))) + "." + base64url(encoder.encode(JSON.stringify(payload)));
+	const key = await crypto.subtle.importKey("raw", encoder.encode(env.LIVEKIT_API_SECRET), {
+		name: "HMAC",
+		hash: "SHA-256"
+	}, false, ["sign"]);
+	const signature = await crypto.subtle.sign("HMAC", key, encoder.encode(unsigned));
+	return unsigned + "." + base64url(new Uint8Array(signature));
+}
+async function livekitRequest(env, method, body, grant) {
+	const host = env.LIVEKIT_URL.replace(/^wss:/, "https:").replace(/^ws:/, "http:").replace(/\/+$/, "");
+	const jwt = await createJWT(env, grant);
+	const response = await fetch(`${host}/twirp/livekit.RoomService/${method}`, {
+		method: "POST",
+		headers: {
+			Authorization: `Bearer ${jwt}`,
+			"Content-Type": "application/json"
+		},
+		body: JSON.stringify(body)
+	});
+	const result = await response.json();
+	if (!response.ok) throw new Error(result.msg || result.message || "LiveKit request failed");
+	return result;
+}
+function jsonError(message, status) {
+	return Response.json({ error: message }, { status });
+}
+// \0virtual:cloudflare/worker-entry
+var worker_entry_default = { async fetch(request, env) {
+	const url = new URL(request.url);
+	if (url.pathname === "/api/health" && request.method === "GET") return Response.json({
+		app: "SASINDU VOICE",
+		status: "online"
+	});
+	if (url.pathname.startsWith("/api/") && (!env.LIVEKIT_URL || !env.LIVEKIT_API_KEY || !env.LIVEKIT_API_SECRET)) return jsonError("LiveKit configuration is missing", 500);
+	if (url.pathname === "/api/rooms" && request.method === "POST") try {
+		const bytes = crypto.getRandomValues(/* @__PURE__ */ new Uint8Array(4));
+		const roomName = "SG-" + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+		await livekitRequest(env, "CreateRoom", {
+			name: roomName,
+			maxParticipants: 4,
+			emptyTimeout: 300,
+			departureTimeout: 20
+		}, { roomCreate: true });
+		return Response.json({
+			success: true,
+			roomName,
+			maxParticipants: 4
+		});
+	} catch (error) {
+		console.error("Room creation error:", error);
+		return jsonError("Could not create room", 500);
+	}
+	if (url.pathname === "/api/token" && request.method === "POST") try {
+		const { roomName, identity } = await request.json();
+		if (typeof roomName !== "string" || !/^SG-[A-F0-9]{8}$/.test(roomName) || typeof identity !== "string" || !/^[a-zA-Z0-9_-]{1,30}$/.test(identity)) return jsonError("Invalid room or identity", 400);
+		if (!(await livekitRequest(env, "ListRooms", { names: [roomName] }, { roomList: true })).rooms?.length) return jsonError("Room not found", 404);
+		const participantToken = await createJWT(env, {
+			roomJoin: true,
+			room: roomName,
+			canPublish: true,
+			canSubscribe: true
+		}, identity);
+		return Response.json({
+			serverUrl: env.LIVEKIT_URL,
+			participantToken
+		});
+	} catch (error) {
+		console.error("Token error:", error);
+		return jsonError("Could not generate token", 500);
+	}
+	if (url.pathname.startsWith("/api/")) return jsonError("API endpoint not found", 404);
+	return env.ASSETS.fetch(request);
+} };
+export { worker_entry_default as default };
+
+//# sourceMappingURL=index.js.map
